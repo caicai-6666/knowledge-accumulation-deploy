@@ -1,6 +1,6 @@
 # 注册中心 MySQL 镜像
 
-本目录维护知识沉淀注册中心使用的 MySQL 8.4 与 MyVector 镜像，仅保留当前版本的构建配置、插件配置和首次初始化脚本。服务、账号、网络与数据卷由[统一部署项目](../readme.md)管理。
+本目录维护知识沉淀注册中心使用的 MySQL 8.4 与 MyVector 镜像，包含构建配置、插件配置、首次初始化脚本和已有库的专项升级说明。服务、账号、网络与数据卷由[统一部署项目](../readme.md)管理。
 
 ---
 
@@ -12,7 +12,8 @@
 | `.dockerignore` | 构建上下文仅包含镜像与初始化所需文件。 |
 | `myvector-options.cnf` | 将插件索引目录设置到 `/var/lib/mysql`，与数据卷一起保留。 |
 | `init/000-myvector-config.sh` | 首次启动时生成插件内部连接配置，权限为 600、属主为 mysql。 |
-| [init/001-schema.sql](init/001-schema.sql) | 唯一业务库初始化：注册中心、共享人员、探索问答、个人助理、A2A、文件备忘与向量缓存，共 26 张表。 |
+| [init/001-schema.sql](init/001-schema.sql) | 唯一业务库初始化：注册中心、共享人员、探索问答、个人助理、A2A、文件备忘与向量缓存，共 30 张表。 |
+| [migrations/20261119-platform-file-permissions.sql](migrations/20261119-platform-file-permissions.sql) | 供已有库单独执行的新平台文件权限升级。 |
 | `init/020-myvector-access.sh` | 授权业务账号执行索引构建、状态查询，并设置插件索引目录。 |
 
 镜像还从固定插件镜像复制 `010-myvector-plugin.sql`，安装插件、UDF 和索引管理存储过程，无需在项目中另存副本。
@@ -44,13 +45,13 @@ docker compose up -d --build --wait mysql
 
 Dockerfile 将 `init/` 复制到 `/docker-entrypoint-initdb.d/`；官方入口仅在空数据目录首次启动时，按文件名顺序执行初始化。目标数据库由 `MYSQL_DATABASE` 指定，后端只连接和使用表，不执行 MySQL 建表。
 
-当前目录不再保留历史迁移文件，也不提供旧版 MySQL 表结构的升级命令。新部署直接使用当前初始化定义；已有数据卷不会重新执行脚本，重新构建镜像不修改已有表。旧结构如需继续使用，应先备份并单独制定数据转换方案，不通过删除数据卷更新表结构。
+已有库按对应版本的专项升级说明执行。新部署直接使用当前初始化定义；已有数据卷不会重新执行脚本，重新构建镜像不修改已有表。旧结构如需继续使用，应先备份并单独制定数据转换方案，不通过删除数据卷更新表结构。
 
 SQLite 的初始化和自动升级由后端独立维护，本次精简不改变其行为。向量查询、快照同步及能力边界见[MyVector 与 vLLM](../registry-be/description/capability/infrastructure/myvector.md)。
 
 ## 当前结构与维护
 
-唯一业务库脚本为 `init/001-schema.sql`，直接创建最终结构，不串联历史 ALTER，也不禁用外键检查。覆盖知识后端 `schema/001–029` 的最终结果，以及原有资源、向量缓存、共享人员和管理员表。画像私有序号初始化为 `(id=1, next_key=1)`，其余业务表为空。
+唯一业务库脚本为 `init/001-schema.sql`，直接创建最终结构，不串联历史 ALTER，也不禁用外键检查。覆盖知识后端 `schema/001–029` 的最终结果，以及原有资源、向量缓存、共享人员和管理员表。画像私有序号初始化为 `(id=1, next_key=1)`，新平台文件权限控制行初始为 `(id=1, baseline_ready=0)`。其余业务表为空。
 
 - 员工包含任职资料、多部门和 `employment_status`（默认 `employed`，离职为 `resigned`）。
 - 问答包含生命周期、消息、生成记录、记忆、全文及向量缓存。
@@ -90,3 +91,28 @@ ALTER TABLE assistant_task_executions
 ```
 
 裁剪条件和持久化范围见[后端心跳说明](../knowledge-accumulation-be/description/capability/application/assistant-heartbeat.md#当前心跳记录裁剪)。完成过裁剪后，不能直接恢复旧约束或旧版执行账本校验；旧版本无法读取 `completed` 且 `node_id=NULL` 的记录。
+
+## 新平台文件权限升级
+
+已有业务库在升级注册中心和知识后端之前执行本节。迁移增加四张表和一行控制数据。新空库直接走 `init/001-schema.sql`。
+
+1. 备份共享业务库，确认执行目标与生产 Compose 项目一致。选择两后端可以协调切换的窗口，避免旧版本仍在写人员权限或同步中间件。
+2. 在 deploy 目录对当前 MySQL 业务库执行升级。部署机使用独立的 `docker-compose` 命令时可替换下面的 `docker compose`。
+
+```bash
+docker compose exec -T mysql sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot "$MYSQL_DATABASE"' \
+  < mysql/migrations/20261119-platform-file-permissions.sql
+```
+
+3. 部署配套的知识后端和注册中心后端。注册中心首次成功取得完整平台目录时登记现有平台为基线。待基线登记完成后再接入新平台。用下面的查询核对基线状态和平台代码。新增平台接入后，在职员工按权限规则取得该平台的 0 级文件权限；平台管理员由独立的管理员授权流程维护。
+
+```sql
+SELECT id, baseline_ready FROM platform_permission_control;
+SELECT platform_code, is_baseline, registered_at
+FROM platform_permission_registry ORDER BY registered_at, platform_code;
+SELECT COUNT(*) AS pending_sync FROM platform_permission_outbox;
+```
+
+重复执行此迁移会保留已登记的平台、基线状态、显式权限变更和待同步项。历史平台的缺权员工可在注册中心核对，通过现有员工权限接口逐人补授。升级失败时修复错误后可重跑同一脚本。应用版本回退时保留这四张表，方便恢复基线和继续处理待同步项。
+
+MySQL 8.4.13 隔离验证已比较空库初始化与旧库升级后的 30 张表，逐表建表定义一致。重复升级保留员工权限、原有管理员、已就绪的基线、显式权限变更记录和待同步项。

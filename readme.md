@@ -21,6 +21,7 @@ knowledge-accumulation-deploy/
 ├── mysql/
 │   ├── Dockerfile
 │   ├── myvector-options.cnf
+│   ├── migrations/
 │   └── init/
 │       ├── 000-myvector-config.sh
 │       ├── 001-schema.sql
@@ -278,7 +279,7 @@ registry 重建不自行撤销中央用户 token；平台会话重新建立前�
 
 MySQL 业务库仅保留 [mysql/init/001-schema.sql](mysql/init/001-schema.sql) 一份最新初始化定义；插件配置、安装与授权保持独立，随空卷首次初始化完成。SQLite 的建表与自动升级由后端独立负责。
 
-已移除历史 MySQL 迁移目录及对应升级工具。部署不需要依次执行旧版本变更；已有卷不会因修改初始化文件或重建镜像而自动变更表结构。旧结构如需继续使用，先备份并单独制定转换方案，不直接对含数据的旧库执行当前建表 SQL 作为升级。
+已有数据卷按对应版本的专项升级说明处理。升级新平台文件权限时，在两个后端启用新版本前执行[新平台文件权限升级](mysql/readme.md#新平台文件权限升级)，首次完整目录只登记现有平台。
 
 
 ---
