@@ -104,32 +104,48 @@ docker compose ps
 
 注册中心原件服务地址由 `KNOWLEDGE_REGISTRY_BASE_URL` 配置，模板为 `http://backend:8000`；文件查询直接复用 `mysql:3306` 和共享业务数据库身份，不另维护一份密码。
 
-首次空卷由 [mysql/init/001-schema.sql](mysql/init/001-schema.sql) 一次创建当前全部业务结构，覆盖注册中心与知识后端 `001–029` 的最终表、索引和约束，以及画像序号初值。无需再执行知识后端历史迁移或工作区数据迁移器；完整边界见 [MySQL 初始化说明](mysql/readme.md#初始化与数据边界)。已有卷不会重新初始化，禁止把此脚本作为升级脚本。
+首次空卷由 [mysql/init/001-schema.sql](mysql/init/001-schema.sql) 一次创建当前全部业务结构，覆盖注册中心、`agent-core` 5 张核心表、探索问答与个人助理元数据、共享人员、A2A 及新平台权限共 27 张表，以及初始种子行。已有数据卷升级须按对应专项迁移执行；完整边界见 [MySQL 初始化与升级说明](mysql/readme.md#初始化与数据边界)。
 
-### 助理、转换钩子与平台协作
+### 助理、原生队列与平台协作
+
+个人助理的消息队列（用户入站 `user_message` 优先级 `10`、`3+` 条自动合并与 `\n\n---\n\n` 分割，以及跨助理 `assistant_message` 优先级 `5`）、执行租约 `active_lease` 与 1B 定时提醒/空闲心跳均直接托管在本地 `agent-core` 原生持久化 `runtime_queue`（存储于共享 MySQL 的 `records` 表），不再通过 `middleware-service` 中转轮询个人助理队列。原有 `KNOWLEDGE_ASSISTANT_QUEUE_*` 变量已移除。
 
 以下变量统一维护在 deploy 根目录 `.env`；完整模板见 [.env.example](.env.example)。表中采用 deploy 键名，注入后去除 `KNOWLEDGE_` 前缀。
 
 | 配置项 | 缺省值 | 部署含义 |
 | --- | --- | --- |
-| `KNOWLEDGE_ASSISTANT_ENABLED` | `false` | 启用个人助理消费、钉钉 Stream 入站、提醒及心跳；启用前准备机器人凭据和助理表。 |
+| `KNOWLEDGE_ASSISTANT_ENABLED` | `false` | 启用个人助理钉钉 Stream 入站、本地持久化队列消费、提醒及空闲心跳巡检。 |
+| `KNOWLEDGE_ASSISTANT_MAX_FILES` | `10` | 单条入站消息允许携带的附件数量上限（已转换/保留于本地 `assistant_robot_inbox`）。 |
+| `KNOWLEDGE_ASSISTANT_MAX_FILE_BYTES` | `20971520` | 单条消息附件总字节上限（默认 20 MiB）。 |
+| `KNOWLEDGE_ASSISTANT_MERGE_MAX_MESSAGES` | `20` | 同一用户排队期间 `user_message` 合并的最大消息条数。 |
+| `KNOWLEDGE_ASSISTANT_MERGE_MAX_BYTES` | `65536` | 合并消息正文的字节上限（默认 64 KiB）。 |
+| `KNOWLEDGE_ASSISTANT_MERGE_MAX_ATTACHMENTS` | `10` | 合并消息允许聚合的附件上限；为 0 或未合并时按策略切分下一轮执行。 |
+| `KNOWLEDGE_ASSISTANT_MERGE_INTERVAL_SECONDS` | `30` | 相邻两条排队用户消息触发合并的时间窗口（秒）。 |
+| `KNOWLEDGE_ASSISTANT_LEASE_SECONDS` | `300` | `agent-core` 任务执行租约时长；崩溃重启后超时租约由 `startup_recover` 自动重入队。 |
+| `KNOWLEDGE_ASSISTANT_SHUTDOWN_TIMEOUT_SECONDS` | `30` | 停机时等待个人助理优雅收敛的超时时间；必须小于 `knowledge-backend` 的 `stop_grace_period: 1m`。 |
 | `KNOWLEDGE_ASSISTANT_MODEL_RETRY_SECONDS` | `30` | 尚未开始生成时，模型准备暂不可用的重试间隔；不重试已经执行后失败的任务。 |
 | `KNOWLEDGE_ASSISTANT_RENDERING_THINKING_EFFORT` | `medium` | finish_task 转换默认开启 medium 推理；可选 none / low / medium / xhigh，与主助理独立。 |
-| `KNOWLEDGE_ASSISTANT_HEARTBEAT_INTERVAL_SECONDS` | `-1` | 全局个人助理心跳间隔；-1 关闭，正整数统一应用于所有已启用助理。 |
-| `KNOWLEDGE_PLATFORM_A2A_ENABLED` | `false` | 启用跨平台协作；需中间件平台会话及 018 表。 |
+| `KNOWLEDGE_ASSISTANT_HEARTBEAT_INTERVAL_SECONDS` | `300` | 全局个人助理心跳间隔；`-1` 关闭，正整数统一应用于所有已启用助理。 |
+| `KNOWLEDGE_MCP_ENABLED` | `true` | 是否启用外部通用 MCP 工具服务（时间/日期、网页检索、外部专家与附件转 PDF）。 |
+| `KNOWLEDGE_MCP_SERVER_URL` | `http://host.docker.internal:22100/mcp` | `knowledge-accumulation-mcp-server` 的 Streamable HTTP 地址，容器内必须可达。 |
+| `KNOWLEDGE_MCP_TIMEOUT_SECONDS` | `360.0` | 单次 MCP 工具调用超时（秒），需覆盖外部专家推理及批量文档转换耗时。 |
+| `KNOWLEDGE_FEEDBACK_DIRECTORY` | `/workspace/data/feedback` | 知识后端用户反馈本地 SQLite（`feedbacks.db`）与截图副本根目录（位于 `knowledge-backend-data` 卷）。 |
+| `KNOWLEDGE_FEEDBACK_RESULT_POLL_INTERVAL_SECONDS` | `30` | 知识后端后台拉取中间件用户反馈处理结果队列的轮询间隔（秒）。 |
+| `KNOWLEDGE_FEEDBACK_RESULT_BATCH_SIZE` | `10` | 知识后端单次轮询最多认领并确认的反馈处理结果条数。 |
+| `KNOWLEDGE_FEEDBACK_MAX_FILES` | `5` | 知识后端单条用户反馈最多允许上传的截图数量。 |
+| `KNOWLEDGE_FEEDBACK_MAX_FILE_BYTES` | `10485760` | 知识后端单张用户反馈截图字节上限（默认 10 MiB）。 |
+| `KNOWLEDGE_PLATFORM_A2A_ENABLED` | `false` | 启用跨平台 A2A 协作；复用中间件平台会话与 `platform_a2a_calls`。 |
 | `KNOWLEDGE_PLATFORM_A2A_RESPONSE_BUFFER_SECONDS` | `5` | 广播发布后的响应缓冲，必须小于整轮等待预算。 |
 | `KNOWLEDGE_PLATFORM_A2A_WAIT_SECONDS` | `90` | 整轮等待预算。 |
 | `KNOWLEDGE_PLATFORM_A2A_POLL_SECONDS` | `1` | 反馈轮询间隔。 |
 | `KNOWLEDGE_PLATFORM_A2A_HTTP_TIMEOUT_SECONDS` | `10` | 单次中间件请求超时。 |
 | `KNOWLEDGE_PLATFORM_A2A_MAX_CONCURRENT_REQUESTS` | `16` | 平台协作请求并发上限。 |
 
-启用助理后，转换钩子只注册在助理 `finish_task` 上，工具执行完成后、正常提交前做一次 JSON 正文生成并由本地 Pydantic 严格校验，不发送接口级 `response_format`；转换后的正文统一用于答案、后续上下文和钉钉交付。主助理与转换器共用后端 `VLLM_MLLM_*` 模型服务配置，转换默认开启 medium 推理，服务须支持 `/tokenize`，且地址必须容器可达。转换失败会终止当前任务，不提交原文或自动重跑。该钩子没有新增迁移、独立模型容器或独立服务端口；详见[转换契约](./knowledge-accumulation-be/description/architecture/workflow/question-answering/assistant-message-rendering.md)。
+启用助理后，转换钩子只注册在助理 `finish_task` 上，工具执行完成后、正常提交前做一次 JSON 正文生成并由本地 Pydantic 严格校验，不发送接口级 `response_format`；转换后的正文统一用于答案、后续上下文和钉钉交付。主助理与转换器共用后端 `VLLM_MLLM_*` 模型服务配置，转换默认开启 medium 推理，服务须支持 `/tokenize`，且地址必须容器可达。转换失败会终止当前任务，不提交原文或自动重跑。详见[转换契约](./knowledge-accumulation-be/description/architecture/workflow/question-answering/assistant-message-rendering.md)。
 
-新部署的完整初始化已包含助理、跨平台 A2A、当前工作区、员工在职状态、上传文件与个人备忘、独立名称/摘要全文索引、附件交付，以及入站顺序和取消状态。默认关闭的功能仍由配置开关控制，建表不代表启用。
+新部署的完整初始化已包含 `agent-core` 5 张核心表、`exploration_*` / `assistant_tree_files` 3 张元数据表、个人助理账本、跨平台 A2A、员工在职状态、上传文件与个人备忘、入站顺序和取消状态。默认关闭的功能仍由配置开关控制，建表不代表启用。
 
-钉钉引用用户/助理消息及富文本适配无需新增环境变量、服务或端口。代码通过镜像打包，更新时执行 `docker compose up -d --build --wait knowledge-backend`，仅重启旧容器不会更新代码。已有数据库的结构升级需按实际状态另行安排，不能重跑空库初始化。
-
-缺失配置项可按模板补齐；本次开启转换推理须将 deploy `.env` 中的 `KNOWLEDGE_ASSISTANT_RENDERING_THINKING_EFFORT` 显式设为 `medium`，仅更新模板不会覆盖已有 `none`。其余开关、地址、凭据和自定义值应保留。修改文件后需重新创建/启动知识后端才能加载；执行前停止使用同一平台身份的 IDE 进程，避免双实例争用。Docker HTTP 健康检查只证明 Web 入口可用，不能证明模型、机器人及中间件已联通。
+更新时先对已有业务库执行 [agent-core 与原生队列结构升级](mysql/readme.md#agent-core-与原生队列结构升级)，再补齐真实 `.env` 中新增的 `KNOWLEDGE_ASSISTANT_*`、`KNOWLEDGE_MCP_*`、`KNOWLEDGE_FEEDBACK_*` 与 `REGISTRY_FEEDBACK_*` 变量（并清理已移除的 `KNOWLEDGE_ASSISTANT_QUEUE_*`、`KNOWLEDGE_DEEPSEEK_*`、`KNOWLEDGE_AGENT_*`、`KNOWLEDGE_MEMORY_EMBEDDING_*`、`KNOWLEDGE_OFFICE_CONVERTER_*` 与 `KNOWLEDGE_PDF_MAX_VISUAL_TOKENS_*`），最后执行 `docker compose up -d --build --wait backend knowledge-backend`。执行前停止使用同一平台身份的 IDE 进程，避免双实例争用。Docker HTTP 健康检查只证明 Web 入口可用，不能证明模型、MCP、机器人及中间件已联通。
 
 ### 启动与数据卷
 
@@ -143,7 +159,7 @@ docker compose logs -f knowledge-backend
 
 入口为 `http://127.0.0.1:15000/knowledge-accumulation/api`；HTTP 健康检查使用 `/openapi.json`。固定单 worker，不开启 reload，不直接扩为多实例。SSE 反向代理需要关闭缓冲并保留用户 Authorization，容器停止宽限为 1 分钟。
 
-知识后端数据使用独立卷 `knowledge-backend-data`（默认完整名称 `registry_knowledge-backend-data`），挂载 `/workspace/data`。头像与 PDF 分别在 `user/avatar`、`user/upload-file`；该卷不自动导入本机已有数据，正式切换需单独迁移并核对文件引用与权限。保持 Compose 项目名 `registry`，避免既有 MySQL 与 registry 数据卷因项目改名变成新卷。
+知识后端数据使用独立卷 `knowledge-backend-data`（默认完整名称 `registry_knowledge-backend-data`），挂载 `/workspace/data`。头像、PDF 与用户反馈分别在 `user/avatar`、`user/upload-file`、`feedback/`（`feedbacks.db` 与 `files/`）；注册中心用户反馈数据同样落在各自 `backend-data` 卷的 `feedback/` 中。上述卷不自动导入本机已有数据，正式切换需单独迁移并核对文件引用与权限。保持 Compose 项目名 `registry`，避免既有 MySQL 与 registry 数据卷因项目改名变成新卷。
 
 registry 头像代理默认改为同网络内的 `http://knowledge-backend:8000`。已有部署 `.env` 的显式旧值会覆盖此默认值，实际切换时需单独调整并重建 `backend`；应核对实际配置。registry 无需挂载知识后端数据卷。
 
@@ -220,7 +236,7 @@ docker compose down
 
 MySQL 数据目录 `/var/lib/mysql` 挂载到命名卷 `mysql-data`，默认完整卷名为 `registry_mysql-data`。普通停止、删除容器和重新构建镜像不会删除该卷。
 
-后端 `/workspace/data` 挂载到 `backend-data`，默认卷名为 `registry_backend-data`，持久化审核数据库、暂存附件和正式资源。该卷不会自动复制本机 `registry-be/data` 中已有记录；迁移开发数据需要停止写入、备份并显式迁移。认证凭据保存在 deploy 根目录 `.env`，不通过人员名单挂载，备份时单独保护实际环境配置。
+后端 `/workspace/data` 挂载到 `backend-data`，默认卷名为 `registry_backend-data`，持久化审核数据库、暂存附件、正式资源，以及注册中心用户需求反馈的独立 SQLite（`/workspace/data/feedback/feedbacks.db`）和本地截图副本（`/workspace/data/feedback/files/`）。该卷不会自动复制本机 `registry-be/data` 中已有记录；迁移开发数据需要停止写入、备份并显式迁移。认证凭据保存在 deploy 根目录 `.env`，不通过人员名单挂载，备份时单独保护实际环境配置。
 
 > **数据边界：** `docker compose down -v` 会删除数据库数据卷，仅在明确需要清空数据时使用。
 
@@ -257,6 +273,20 @@ registry 重建不自行撤销中央用户 token；平台会话重新建立前�
 
 本次更新部署声明和文档，不启动、重建容器或迁移数据卷。用户头像已在本地迁至知识后端，但旧 backend-data 卷可能仍含历史头像，不自动删除该卷中的任何文件。
 
+### 注册中心用户需求反馈通道上线检查
+
+`registry-be` 已接入用户需求反馈通道、反馈处理结果后台消费及中间件平台目录 `supports_auto_ops` 兼容，**不涉及 MySQL 表结构变更**；正式上线前需核对：
+
+1. **前置依赖**：先更新并启动 `middleware-service`（确保提供 `/feedbacks/*`、`/feedback-results/*` 接口以及平台目录 `supports_auto_ops` 与非 A2A 子平台空 `a2aresponsibility` 规则）。
+2. **补齐真实 `.env`**：在部署根目录真实 `.env` 中补充以下 6 项 `REGISTRY_FEEDBACK_*` 变量（不改动已有其他配置）：
+   - `REGISTRY_FEEDBACK_DIRECTORY=/workspace/data/feedback`
+   - `REGISTRY_FEEDBACK_RESULT_POLL_INTERVAL_SECONDS=30`
+   - `REGISTRY_FEEDBACK_RESULT_BATCH_SIZE=10`
+   - `REGISTRY_FEEDBACK_MAX_FILES=5`
+   - `REGISTRY_FEEDBACK_MAX_FILE_BYTES=10485760`
+   - `REGISTRY_FEEDBACK_RESULT_CONSUMER_ENABLED=true`
+3. **网关与镜像**：`registry-frontend` 的 Nginx 已设置 `client_max_body_size 100m`，满足反馈截图（默认单张 10 MiB、最多 5 张）上传；外层反向代理亦需允许对应 multipart 请求体大小。因 `registry-be` 新增 `python-multipart` 依赖及 `/workspace/data/feedback/files` 目录准备，部署时须执行 `docker compose up -d --build --wait backend` 重建 `backend` 镜像。
+
 ---
 
 ## 构建与文件追踪边界
@@ -279,7 +309,7 @@ registry 重建不自行撤销中央用户 token；平台会话重新建立前�
 
 MySQL 业务库仅保留 [mysql/init/001-schema.sql](mysql/init/001-schema.sql) 一份最新初始化定义；插件配置、安装与授权保持独立，随空卷首次初始化完成。SQLite 的建表与自动升级由后端独立负责。
 
-已有数据卷按对应版本的专项升级说明处理。升级新平台文件权限时，在两个后端启用新版本前执行[新平台文件权限升级](mysql/readme.md#新平台文件权限升级)，首次完整目录只登记现有平台。
+已有数据卷按对应版本的专项升级说明处理。升级新平台文件权限时，在两个后端启用新版本前执行[新平台文件权限升级](mysql/readme.md#新平台文件权限升级)；升级 `agent-core` 与个人助理原生队列架构时，先执行 [agent-core 与原生队列结构升级](mysql/readme.md#agent-core-与原生队列结构升级)。
 
 
 ---
@@ -291,27 +321,26 @@ MySQL 业务库仅保留 [mysql/init/001-schema.sql](mysql/init/001-schema.sql) 
 
 ---
 
-## 附件转换与探索上传
+## 附件转换、外部 MCP 与探索上传
 
-知识后端镜像安装 LibreOffice Writer/Calc、字体和 olefile，复制 `assets/fonts/` 中的中文字体与许可证。个人助理和探索上传共用独立图片、Word、Excel 转换器，成功后只持久保存 PDF；不新增容器、端口或数据库表。更新必须重建后端镜像，不能仅 restart。
+知识后端已基于 `agent-core` 与外部 MCP 服务（`knowledge-accumulation-mcp-server`）重构。知识后端镜像仅安装 `git` 与 `ca-certificates` 以拉取 `agent-core[mysql,pdf]`，不再在镜像内打包 LibreOffice、系统字体或 `assets/fonts/`；时间/日期、网页检索与精炼、外部 DeepSeek 专家以及 Office/图片统一转 PDF 能力全部委托给独立部署的 `knowledge-accumulation-mcp-server`。
 
 | deploy 配置 | 注入知识后端 | 默认值 |
 | --- | --- | --- |
-| `KNOWLEDGE_OFFICE_CONVERTER_EXECUTABLE` | `OFFICE_CONVERTER_EXECUTABLE` | `/usr/bin/soffice`，必须为容器内路径；留空可自动查找。 |
-| `KNOWLEDGE_PDF_MAX_VISUAL_TOKENS_PER_PAGE` | `PDF_MAX_VISUAL_TOKENS_PER_PAGE` | `2048`，正整数，控制 PDF 单页图片分辨率。 |
+| `KNOWLEDGE_MCP_ENABLED` | `MCP_ENABLED` | `true`，是否启用外部通用 MCP 工具服务。 |
+| `KNOWLEDGE_MCP_SERVER_URL` | `MCP_SERVER_URL` | `http://host.docker.internal:22100/mcp`，需从 `knowledge-backend` 容器内部可达。 |
+| `KNOWLEDGE_MCP_TIMEOUT_SECONDS` | `MCP_TIMEOUT_SECONDS` | `360.0`，覆盖外部专家与文档批量转换耗时。 |
 
-已有部署需在根 `.env` 补齐两项；配置变更需重新创建后端。此视觉预算不等于模型实际计费 token，已驻留文件需随服务重启重新加载。
+> **跨容器访问注意：** 宿主机独立部署的 `knowledge-accumulation-mcp-server` 默认绑在回环与 Docker 网桥网关端口 `22100`；若开启了官方 `mcp` SDK 的 DNS rebinding Host 校验，需放行 `host.docker.internal:*`（或反向代理改写 `Host` 头），否则容器经 `host.docker.internal:22100/mcp` 访问可能被拒绝（421 Invalid Host header）。
 
-探索原始附件最多 10 份、每份 10 MiB、合计 20 MiB，转换后的 PDF 同样受此大小限制。前端提交原件，注册请求等待整批转换后才返回 201，随后订阅 SSE。转换失败返回 422、大小超限返回 413、依赖不可用或繁忙返回 503；失败不替代旧任务。支持格式与转换规则见[后端附件说明](./knowledge-accumulation-be/description/capability/application/attachment-conversion.md)。
+探索原始附件最多 10 份、每份 10 MiB、合计 20 MiB，转换后的 PDF 同样受此大小限制。前端提交原件，注册请求等待整批转换后才返回 201，随后订阅 SSE。转换失败返回 422、大小超限返回 413、依赖不可用或繁忙返回 503；失败不替代旧任务。个人助理入站消息中的附件统一转换后持久保存在本地文件目录，由 `agent-core` 原生持久化队列携带引用并按 `status='published'` 保留供后续引用回复。
 
-网关请求体限制应至少 22 MiB，为 20 MiB 附件、问题正文和 multipart 留出空间；注册接口读取超时建议不少于 1800 秒，避免较慢 Office 批量转换被提前截断。知识前端镜像的 Nginx 已使用 22 MiB 请求体上限和 3600 秒读取超时；外部 HTTPS 网关需按其独立部署配置核对，不能仅调整浏览器等待时间。POST 不自动重试。
+网关请求体限制应至少 22 MiB，为 20 MiB 附件、问题正文和 multipart 留出空间；若需支持用户反馈单次携带超过 22 MiB 的多张高分辨率截图（默认上限 5 张 × 10 MiB = 50 MiB），需同步上调知识前端 Nginx `client_max_body_size` 与外层网关请求体上限（如 `55m`）。注册接口读取超时建议不少于 1800 秒，避免较慢 Office 批量转换与外部专家调用被提前截断。知识前端镜像的 Nginx 当前使用 22 MiB 请求体上限和 3600 秒读取超时；外部 HTTPS 网关需按其独立部署配置核对。POST 不自动重试。
 
 ```bash
 docker compose config --quiet
 docker compose up -d --build --wait knowledge-backend knowledge-frontend
 ```
-
-2026-11-13 同步配置与文档，同时补齐实际配置中缺失的全局助理心跳间隔 `KNOWLEDGE_ASSISTANT_HEARTBEAT_INTERVAL_SECONDS=300`。实际生产配置、使用合成密码的模板配置、开发 Compose 均通过 `config --quiet`；解析结果确认转换路径、视觉预算及心跳值正确，新增参数仅注入知识后端。未修改已有数据库或运行数据，未重建镜像或重启服务。
 
 
 ### 工具失败分层升级

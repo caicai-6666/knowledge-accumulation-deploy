@@ -12,8 +12,9 @@
 | `.dockerignore` | 构建上下文仅包含镜像与初始化所需文件。 |
 | `myvector-options.cnf` | 将插件索引目录设置到 `/var/lib/mysql`，与数据卷一起保留。 |
 | `init/000-myvector-config.sh` | 首次启动时生成插件内部连接配置，权限为 600、属主为 mysql。 |
-| [init/001-schema.sql](init/001-schema.sql) | 唯一业务库初始化：注册中心、共享人员、探索问答、个人助理、A2A、文件备忘与向量缓存，共 30 张表。 |
+| [init/001-schema.sql](init/001-schema.sql) | 唯一业务库初始化：注册中心、共享人员、`agent-core` 核心表、探索问答、个人助理（原生持久化队列）、A2A、文件备忘、新平台权限与向量缓存，共 27 张表。 |
 | [migrations/20261119-platform-file-permissions.sql](migrations/20261119-platform-file-permissions.sql) | 供已有库单独执行的新平台文件权限升级。 |
+| [migrations/20261127-agent-core-migration.sql](migrations/20261127-agent-core-migration.sql) | 供已有库单独执行的 `agent-core` 核心表与个人助理原生队列架构升级。 |
 | `init/020-myvector-access.sh` | 授权业务账号执行索引构建、状态查询，并设置插件索引目录。 |
 
 镜像还从固定插件镜像复制 `010-myvector-plugin.sql`，安装插件、UDF 和索引管理存储过程，无需在项目中另存副本。
@@ -51,17 +52,45 @@ SQLite 的初始化和自动升级由后端独立维护，本次精简不改变�
 
 ## 当前结构与维护
 
-唯一业务库脚本为 `init/001-schema.sql`，直接创建最终结构，不串联历史 ALTER，也不禁用外键检查。覆盖知识后端 `schema/001–029` 的最终结果，以及原有资源、向量缓存、共享人员和管理员表。画像私有序号初始化为 `(id=1, next_key=1)`，新平台文件权限控制行初始为 `(id=1, baseline_ready=0)`。其余业务表为空。
+唯一业务库脚本为 `init/001-schema.sql`，直接创建最终结构，不串联历史 ALTER，也不禁用外键检查。覆盖 `agent-core` 5 张核心表、`exploration_trees` / `exploration_tree_files` / `assistant_tree_files` 3 张元数据表，以及个人助理账本、共享人员、注册中心 `resources`、`myvector_documents` 和新平台文件权限表（共 27 张表）。初始种子行：`agent_core_schema` 为 `(id=1, version=1)`，画像私有序号为 `(id=1, next_key=1)`，新平台文件权限控制行初始为 `(id=1, baseline_ready=0)`。其余业务表为空。
 
 - 员工包含任职资料、多部门和 `employment_status`（默认 `employed`，离职为 `resigned`）。
-- 问答包含生命周期、消息、生成记录、记忆、全文及向量缓存。
-- 个人助理包含工作区、画像、提醒、交付、入站顺序与取消约束、上传文件和个人备忘；名称与摘要具有独立 ngram 全文索引。
-- 资源保留有符号 `file_level BIGINT NULL`，SQLite 审核状态仍由 registry 后端管理。
-- 两张 MyVector 缓存使用 4096 维、HNSW/Cosine、容量 10,000；建表不调用模型，不自动构建向量索引。运行配置须与维度一致。
+- 探索问答与个人助理的对话树、工作区、压缩窗口、记忆向量、文件备忘、`runtime_queue` 持久化队列、`active_lease` 租约及 1B 提醒/心跳状态统一托管在 `agent-core` 核心表（`records`、`spaces`、`memory`、`file_notes`、`agent_core_schema`）与 3 张轻量元数据表中，不再创建已废弃的旧 `question_*`、`assistant_workspaces`、`assistant_reminders` 表。
+- 个人助理外围保留 `assistants`、`assistant_task_executions`、`assistant_deliveries`、`assistant_portraits`、`assistant_portrait_sequence`、`assistant_portrait_actions`、`assistant_file_notes`、`uploaded_files`、`assistant_robot_inbox` 与 `platform_a2a_calls`，且不再对旧 `question_*` / `assistant_reminders` 施加外键约束。
+- 注册中心保留 `resources`（含 `file_level BIGINT NULL`）与 `myvector_documents`（4096 维、HNSW/Cosine、容量 10,000；SQLite 审核状态仍由 `registry-be` 管理，MyVector 插件继续服务注册中心相似度检索）。
 
 后续数据库契约变更须同步此脚本。知识后端不再保留历史 SQL，新部署只使用本脚本，也不运行旧工作区数据迁移器；结构演进仅通过 Git 历史追溯。此脚本不包含真实员工、权限、消息或附件，不从开发数据库导出业务数据。
 
 首次部署先执行 `docker compose up -d --build --wait mysql`，完成初始化后再启动后端。已有数据目录不会重新执行；不要为了更新结构删除现有数据卷。现有开发库及数据保持不变。
+
+---
+
+## agent-core 与原生队列结构升级
+
+从旧版 30 表业务库升级至接入 `agent-core` 与原生持久化队列的知识后端版本时，必须在启动新镜像前先执行一次专项升级迁移（新空库直接走 `init/001-schema.sql`）。迁移脚本完全幂等，可安全重复执行，并保留原有 `question_*`、`assistant_workspaces` 与 `assistant_reminders` 表及历史数据作为归档，不执行删表。
+
+1. 备份共享业务库，确认目标与生产 Compose 项目一致，并先停止或维护窗口下切旧版 `knowledge-backend`。
+2. 在 deploy 目录对当前 MySQL 业务库执行升级：
+
+```bash
+docker compose exec -T mysql sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot "$MYSQL_DATABASE"' \
+  < mysql/migrations/20261127-agent-core-migration.sql
+```
+
+3. 验证新增 8 张表、`agent_core_schema` 种子行以及 3 个旧外键是否已解除：
+
+```sql
+SELECT id, version FROM agent_core_schema;
+SHOW TABLES WHERE Tables_in_registry IN (
+  'records', 'spaces', 'memory', 'file_notes', 'agent_core_schema',
+  'exploration_trees', 'exploration_tree_files', 'assistant_tree_files'
+);
+SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'FOREIGN KEY'
+  AND CONSTRAINT_NAME IN ('fk_assistant_tree_identity', 'fk_assistant_execution_node', 'fk_assistant_delivery_reminder');
+```
+
+确认上面最后一条外键查询返回空集且 `agent_core_schema` 为 `(1, 1)` 后，再更新 `.env` 并执行 `docker compose up -d --build --wait knowledge-backend`。
 
 ---
 
