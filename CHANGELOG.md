@@ -1,5 +1,18 @@
 # 变更日志
 
+## 2026-12-11 · 同步注册中心文档（反馈通道、默认端口与跨仓库链接）
+
+| 仓库 | 提交号 |
+| --- | --- |
+| 前端 `registry-fe` | 未变更 |
+| 后端 `registry-be` | `5aa337a` |
+| deploy | 本次提交 |
+
+- **变更内容**：在 `registry-be` 补齐用户需求反馈通道的总览、存储边界、配置组与 API 导航说明；将 `README.md`、`runtime.md` 及 7 份 API 文档的示例端口统一对齐为 `16000` / `16080`；修复 7 处指向旧版 `001-resources.sql` 与历史 `schema/` 的失效链接并归位导航项。
+- **环境变量**：无新增或删除（`REGISTRY_FEEDBACK_*` 已于前序提交同步；本机 `registry-be/.env` 与 `deploy/.env` 已增量补齐对应默认值）。
+- **数据卷 / 迁移**：无。
+- **升级命令**：仅文档同步，无需重建容器；若尚未部署前序反馈通道版本，请先按 `readme.md` 核对生产 `.env` 中的 6 项 `REGISTRY_FEEDBACK_*` 后执行 `docker compose up -d --build --no-deps --force-recreate backend`。
+
 ## 2026-12-11 · 个人助理三分区画像、主用户画像动态注入与定时同步中间件
 
 | 仓库 | 提交号 |
