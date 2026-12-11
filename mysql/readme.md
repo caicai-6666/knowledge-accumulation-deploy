@@ -15,6 +15,7 @@
 | [init/001-schema.sql](init/001-schema.sql) | 唯一业务库初始化：注册中心、共享人员、`agent-core` 核心表、探索问答、个人助理（原生持久化队列）、A2A、文件备忘、新平台权限与向量缓存，共 27 张表。 |
 | [migrations/20261119-platform-file-permissions.sql](migrations/20261119-platform-file-permissions.sql) | 供已有库单独执行的新平台文件权限升级。 |
 | [migrations/20261127-agent-core-migration.sql](migrations/20261127-agent-core-migration.sql) | 供已有库单独执行的 `agent-core` 核心表与个人助理原生队列架构升级。 |
+| [migrations/20261210-assistant-portrait-sections.sql](migrations/20261210-assistant-portrait-sections.sql) | 供已有库单独执行的个人助理三分区画像升级（为 `assistant_portraits` 补充 `section` 列与联合索引）。 |
 | `init/020-myvector-access.sh` | 授权业务账号执行索引构建、状态查询，并设置插件索引目录。 |
 
 镜像还从固定插件镜像复制 `010-myvector-plugin.sql`，安装插件、UDF 和索引管理存储过程，无需在项目中另存副本。
@@ -91,6 +92,28 @@ WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'FOREIGN KEY'
 ```
 
 确认上面最后一条外键查询返回空集且 `agent_core_schema` 为 `(1, 1)` 后，再更新 `.env` 并执行 `docker compose up -d --build --wait knowledge-backend`。
+
+---
+
+## 个人助理三分区画像结构升级
+
+知识后端将 `assistant_portraits` 升级为三分区结构（`preference`、`work_scope`、`recent_work`），并在启动阶段通过 `AssistantPortraitRepository.validate_schema()` 校验 `section` 列是否存在。新空库直接通过 [init/001-schema.sql](init/001-schema.sql) 初始化；已有业务库必须在部署新版 `knowledge-backend` 前执行一次幂等升级脚本（存量记录默认归入 `preference` 区，不修改历史内容）：
+
+1. 备份共享业务库，确认目标与当前 Compose 项目一致，并在 deploy 根目录执行：
+
+```bash
+docker compose exec -T mysql sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot "$MYSQL_DATABASE"' \
+  < mysql/migrations/20261210-assistant-portrait-sections.sql
+```
+
+2. 验证 `section` 列与联合索引已就位：
+
+```sql
+SHOW COLUMNS FROM `assistant_portraits` LIKE 'section';
+SHOW INDEX FROM `assistant_portraits` WHERE `Key_name` = 'idx_portraits_owner_subject_section';
+```
+
+确认两项均返回非空结果后，再在 deploy `.env` 补齐 `KNOWLEDGE_ASSISTANT_PORTRAIT_SYNC_*` 配置并重建 `knowledge-backend`。
 
 ---
 

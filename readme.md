@@ -126,6 +126,9 @@ docker compose ps
 | `KNOWLEDGE_ASSISTANT_MODEL_RETRY_SECONDS` | `30` | 尚未开始生成时，模型准备暂不可用的重试间隔；不重试已经执行后失败的任务。 |
 | `KNOWLEDGE_ASSISTANT_RENDERING_THINKING_EFFORT` | `medium` | finish_task 转换默认开启 medium 推理；可选 none / low / medium / xhigh，与主助理独立。 |
 | `KNOWLEDGE_ASSISTANT_HEARTBEAT_INTERVAL_SECONDS` | `300` | 全局个人助理心跳间隔；`-1` 关闭，正整数统一应用于所有已启用助理。 |
+| `KNOWLEDGE_ASSISTANT_PORTRAIT_SYNC_ENABLED` | `false` | 启用定时将主用户三分区画像全表同步至中间件（`POST /api/user/portraits/full-table`）。 |
+| `KNOWLEDGE_ASSISTANT_PORTRAIT_SYNC_INTERVAL_SECONDS` | `300` | 主用户三分区画像定时同步间隔（秒）。 |
+| `KNOWLEDGE_ASSISTANT_PORTRAIT_SYNC_OPERATION_TIMEOUT_SECONDS` | `30` | 单次全表画像同步操作及读取超时（秒）。 |
 | `KNOWLEDGE_MCP_ENABLED` | `true` | 是否启用外部通用 MCP 工具服务（时间/日期、网页检索、外部专家与附件转 PDF）。 |
 | `KNOWLEDGE_MCP_SERVER_URL` | `http://host.docker.internal:22100/mcp` | `knowledge-accumulation-mcp-server` 的 Streamable HTTP 地址，容器内必须可达。 |
 | `KNOWLEDGE_MCP_TIMEOUT_SECONDS` | `360.0` | 单次 MCP 工具调用超时（秒），需覆盖外部专家推理及批量文档转换耗时。 |
@@ -145,7 +148,7 @@ docker compose ps
 
 新部署的完整初始化已包含 `agent-core` 5 张核心表、`exploration_*` / `assistant_tree_files` 3 张元数据表、个人助理账本、跨平台 A2A、员工在职状态、上传文件与个人备忘、入站顺序和取消状态。默认关闭的功能仍由配置开关控制，建表不代表启用。
 
-更新时先对已有业务库执行 [agent-core 与原生队列结构升级](mysql/readme.md#agent-core-与原生队列结构升级)，再补齐真实 `.env` 中新增的 `KNOWLEDGE_ASSISTANT_*`、`KNOWLEDGE_MCP_*`、`KNOWLEDGE_FEEDBACK_*` 与 `REGISTRY_FEEDBACK_*` 变量（并清理已移除的 `KNOWLEDGE_ASSISTANT_QUEUE_*`、`KNOWLEDGE_DEEPSEEK_*`、`KNOWLEDGE_AGENT_*`、`KNOWLEDGE_MEMORY_EMBEDDING_*`、`KNOWLEDGE_OFFICE_CONVERTER_*` 与 `KNOWLEDGE_PDF_MAX_VISUAL_TOKENS_*`），最后执行 `docker compose up -d --build --wait backend knowledge-backend`。执行前停止使用同一平台身份的 IDE 进程，避免双实例争用。Docker HTTP 健康检查只证明 Web 入口可用，不能证明模型、MCP、机器人及中间件已联通。
+更新时先对已有业务库执行 [agent-core 与原生队列结构升级](mysql/readme.md#agent-core-与原生队列结构升级) 与 [个人助理三分区画像结构升级](mysql/readme.md#个人助理三分区画像结构升级)，再补齐真实 `.env` 中新增的 `KNOWLEDGE_ASSISTANT_*`（含 `KNOWLEDGE_ASSISTANT_PORTRAIT_SYNC_*`）、`KNOWLEDGE_MCP_*`、`KNOWLEDGE_FEEDBACK_*` 与 `REGISTRY_FEEDBACK_*` 变量（并清理已移除的 `KNOWLEDGE_ASSISTANT_QUEUE_*`、`KNOWLEDGE_DEEPSEEK_*`、`KNOWLEDGE_AGENT_*`、`KNOWLEDGE_MEMORY_EMBEDDING_*`、`KNOWLEDGE_OFFICE_CONVERTER_*` 与 `KNOWLEDGE_PDF_MAX_VISUAL_TOKENS_*`），最后执行 `docker compose up -d --build --wait backend knowledge-backend`。执行前停止使用同一平台身份的 IDE 进程，避免双实例争用。Docker HTTP 健康检查只证明 Web 入口可用，不能证明模型、MCP、机器人及中间件已联通。
 
 ### 启动与数据卷
 
@@ -309,7 +312,7 @@ registry 重建不自行撤销中央用户 token；平台会话重新建立前�
 
 MySQL 业务库仅保留 [mysql/init/001-schema.sql](mysql/init/001-schema.sql) 一份最新初始化定义；插件配置、安装与授权保持独立，随空卷首次初始化完成。SQLite 的建表与自动升级由后端独立负责。
 
-已有数据卷按对应版本的专项升级说明处理。升级新平台文件权限时，在两个后端启用新版本前执行[新平台文件权限升级](mysql/readme.md#新平台文件权限升级)；升级 `agent-core` 与个人助理原生队列架构时，先执行 [agent-core 与原生队列结构升级](mysql/readme.md#agent-core-与原生队列结构升级)。
+已有数据卷按对应版本的专项升级说明处理。升级新平台文件权限时，在两个后端启用新版本前执行[新平台文件权限升级](mysql/readme.md#新平台文件权限升级)；升级 `agent-core` 与个人助理原生队列架构时，先执行 [agent-core 与原生队列结构升级](mysql/readme.md#agent-core-与原生队列结构升级)；升级个人助理三分区画像结构时，先执行 [个人助理三分区画像结构升级](mysql/readme.md#个人助理三分区画像结构升级)。
 
 
 ---
@@ -348,3 +351,5 @@ docker compose up -d --build --wait knowledge-backend knowledge-frontend
 知识后端的明确工具执行失败现返回失败回执供主模型继续处理，连续参数纠错仍受上限约束；取消、宿主失效、审计故障及写入不确定保持停止。正文转换明确失败不会登记发送原文或附件，后续成功后才交付。更新仅随知识后端源码进入镜像，无新增环境变量、SQL 或服务；执行 `docker compose up -d --build --wait knowledge-backend` 才能加载新代码。
 
 2026-11-14 文档与配置复核：Compose 已完整映射知识后端 `.env.example` 中的参数，实际 deploy `.env` 无缺项；转换路径、视觉预算和全局心跳已有配置。本次仅同步说明，不重建镜像、重启服务或运行数据库初始化。
+
+2026-12-10 同步更新：已在 [mysql/init/001-schema.sql](mysql/init/001-schema.sql)、[mysql/migrations/20261210-assistant-portrait-sections.sql](mysql/migrations/20261210-assistant-portrait-sections.sql)、[.env.example](.env.example) 与 [docker-compose.yaml](docker-compose.yaml) 中同步 `assistant_portraits` 三分区结构与 `KNOWLEDGE_ASSISTANT_PORTRAIT_SYNC_*` 环境变量映射；本次不直接修改真实 `.env`，也不重建容器或执行线上数据库迁移。
